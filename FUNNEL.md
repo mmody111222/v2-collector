@@ -143,6 +143,31 @@ existing gaps: `IR +232`, `RU +172`, `TR +151`, `CN +6`, `SC +10`, `AU +8`,
 763 fail parsing. `MAX_UNIQUE=100000` leaves room for the larger pool, and
 existing state rows are kept.
 
+### Second CI run (fix deployed, cache restored)
+
+GitHub run `49540357691` on `59276af` completed in 10m34s with restored state:
+
+| metric | run 1 | run 2 |
+|---|---:|---:|
+| sources answered | 53 / 63 | 57 / 63 |
+| raw links | 142,934 | 177,294 |
+| unique configs | 62,216 | 83,710 |
+| real tests | 3,600 | 3,600 |
+| passed real probe | 1,005 | 907 |
+| HTTPS verified this run | 697 | 624 |
+| published pool | 697 | 1,321 |
+| verified countries | 38 | 39 |
+
+- Published pool grew to **1,321 verified servers in 39 countries**: all 697
+  prior verified nodes stayed, plus 624 new ones. The one new country was `GE`.
+- Independent recheck: **40/40 still pass (recall 100%)**, feed hash
+  `35db3c63a661...`; 3/40 exit-country mismatches.
+- Gulf: `AE = 10 verified (146 tested)`, `SA = 1 verified (7 tested)`;
+  `gulf4 = 11`.
+- `stable` is still 0: the tier requires 3 passes per node in 24h.
+- Cumulative state: 83,727 nodes, 17,976 tested (includes TCP-dead counts),
+  1,321 verified.
+
 ## Schemes
 
 | scheme | unique |
