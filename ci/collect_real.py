@@ -89,14 +89,20 @@ def fetch(url):
     return url, ''
 
 def b64_try(txt):
-    s = txt.strip()
-    if not (20 <= len(s) <= 400000):
+    s = re.sub(r'\s+', '', txt)
+    if not (20 <= len(s) <= 8000000):
         return None
-    try:
-        d = base64.b64decode(s + '=' * (-len(s) % 4), validate=False).decode('utf-8', 'replace')
-    except Exception:
-        return None
-    return d if '://' in d else None
+    pad = s + '=' * (-len(s) % 4)
+    fns = ((base64.urlsafe_b64decode, base64.b64decode)
+           if ('-' in s or '_' in s) else (base64.b64decode,))
+    for fn in fns:
+        try:
+            d = fn(pad).decode('utf-8', 'replace')
+        except Exception:
+            continue
+        if '://' in d:
+            return d
+    return None
 
 def maybe_b64(txt):
     if '://' in txt:
@@ -115,10 +121,11 @@ def expand_body(body):
     whole = maybe_b64(body)
     if whole is not body:
         found.extend(URI_RE.findall(whole))
-    for tok in B64_RE.findall(body):
-        dec = b64_try(tok)
-        if dec:
-            found.extend(URI_RE.findall(dec))
+    else:
+        for tok in B64_RE.findall(body):
+            dec = b64_try(tok)
+            if dec:
+                found.extend(URI_RE.findall(dec))
     return list(dict.fromkeys(found))
 
 def collect_sources():

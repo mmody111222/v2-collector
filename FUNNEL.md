@@ -29,9 +29,11 @@ Generated: `2026-12-15T11:13:31+00:00`
   marginal country yield does not justify a second test engine. Revisit only if
   the unclaimed-config experiment shows those protocols carry scarce countries.
 - **Allocation is country-aware and persistent** (`ci/state.py`), not a shuffle.
-- **Unclaimed configs get a measured share** (`EXPLORE=0.15`). They are 58% of
+- **Unclaimed configs get a measured share** (`EXPLORE=0.05`). They are 58% of
   supply and the only route to a country that publishes no claims. Their exit
-  country is recorded, so the next run can allocate them for real.
+  country is recorded, so the next run can allocate them for real. The 0.15
+  test on the local snapshot found no new country from unclaimed configs (all 15
+  exit countries also had claimed supply), so the share was cut.
 - **Claims are not trusted as truth.** The live feed shows AE-claimed configs
   exiting in NL. Allocation groups by measured `exit_cc` first and falls back
   to the claim only for untested nodes.
@@ -79,6 +81,67 @@ Two measurements changed the design:
 - **Unclaimed configs did not add countries at `EXPLORE=0.15`.** All 15 exit
   countries seen from unclaimed configs also had claimed supply. The share was
   cut to 0.05 and kept as a guard for when claimed supply is exhausted.
+
+## CI validation (`2026-12-15T12:21Z`, first state run)
+
+GitHub run `49537214385` completed in 10m44s with no restored cache.
+
+| metric | live before (uniform, 2,400 tests) | CI state run (3,600 tests) |
+|---|---:|---:|
+| raw links | 179,953 | 142,934 |
+| unique configs | 83,113 | 62,216 |
+| real tests | 2,400 | 3,600 |
+| passed real probe | — | 1,005 |
+| HTTPS verified | 238 | 697 |
+| verified countries | 25 | 38 |
+
+- Verified countries rose by **13** (`25 -> 38`), and every published country
+  has at least one verified node.
+- First Gulf results: `AE = 10 verified (140 tested)`, `SA = 1 verified (7
+  tested)`. `files.gulf4 = 11`.
+- Independent recheck: **39/40 still pass (recall 97.5%)**, feed hash
+  `5addb79079a1...`; 3/40 exit-country mismatches.
+- 3,600 tests took 5m16s; HTTPS verification of 1,005 passes took 2m14s.
+- `stable = 0` is expected on the first run: stability needs repeated passes in
+  24h.
+- `state_tested = 10,622` = 3,600 real candidates + 7,022 TCP-dead nodes
+  recorded from the first three TCP chunks (4,978 of 12,000 open).
+
+Caveat: this is not a clean allocator-only A/B. The CI vantage differs from
+the live run, the budget is 50% larger, and the first CI pass lost source
+supply to the base64 bug below.
+
+### Supply bug found by comparing CI sources with the audit
+
+CI's 53 answered sources summed to 142,934 raw links, but three production
+sources that the audit decoded contributed 0 raw links:
+
+| source | file | links after fix |
+|---|---:|---:|
+| `Leon406/SubCrawler/.../sub/share/vless` | 7.4 MB | 20,947 |
+| `Surfboardv2ray/TGParse/.../splitted/mixed` | 2.6 MB | 7,704 |
+| `Surfboardv2ray/Proxy-sorter/.../converted.txt` | 1.5 MB | 3,760 |
+
+Cause: `ci/collect_real.py::b64_try` capped decoded blobs at 400 KB and did
+not strip whitespace. All three sources are a single large base64 blob (one
+with line wrapping). The audit's reader had no such cap. Fix: cap raised to
+8 MB, whitespace stripped, URL-safe base64 tried, and pure-base64 bodies are
+decoded once instead of twice.
+
+Local measurement after the fix (all sources fetched, same parse and dedupe):
+
+| supply | before fix | after fix | delta |
+|---|---:|---:|---:|
+| unique parsed configs | 62,811 | 83,789 | **+20,978 (+33%)** |
+| unique endpoints | 39,137 | 53,494 | **+14,357 (+37%)** |
+| claimed countries | 120 | 120 | 0 |
+
+The three sources add depth (mostly vless) in countries that already have
+claims; they add no new claimed countries. They do add claimed supply for
+existing gaps: `IR +232`, `RU +172`, `TR +151`, `CN +6`, `SC +10`, `AU +8`,
+`TW +9`, `AE +14`, `SA +2`, `BH +2`. Of their 32,411 links, 31,648 parse and
+763 fail parsing. `MAX_UNIQUE=100000` leaves room for the larger pool, and
+existing state rows are kept.
 
 ## Schemes
 

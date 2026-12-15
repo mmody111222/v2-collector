@@ -74,6 +74,18 @@ def test_expand_body_decodes_embedded_base64():
     assert len(cr.expand_body(base64.b64encode(whole.encode()).decode())) == 2
 
 
+def test_expand_body_decodes_large_wrapped_base64():
+    # Three production sources are single 1.4-7.4 MB base64 blobs, one with
+    # line wrapping. A 400 KB cap silently dropped all three.
+    uris = ["vless://%s@h%d.example:443#AE" % (UUID, i) for i in range(6000)]
+    blob = base64.b64encode("\n".join(uris).encode()).decode()
+    wrapped = "\n".join(blob[i:i + 76] for i in range(0, len(blob), 76))
+    got = cr.expand_body(wrapped)
+    assert len(blob) > 400000
+    assert len(got) == len(uris)
+    assert got[0] == uris[0] and got[-1] == uris[-1]
+
+
 def test_verified_pool_survives_between_runs():
     conn = state.connect(":memory:")
     def node(i, cc):
