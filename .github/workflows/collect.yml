@@ -27,15 +27,40 @@ jobs:
           chmod +x /tmp/xraybin/xray
           /tmp/xraybin/xray version | head -1
 
+      - name: Prepare state dir
+        run: mkdir -p state
+
+      - name: Restore collector state
+        uses: actions/cache@v4
+        with:
+          path: state
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            state-
+
+      - name: Install collector deps
+        run: python3 -m pip install --quiet pycountry
+
       - name: Collect and real-test
         env:
           XRAY: /tmp/xraybin/xray
           OUT: out
-          REAL_CAP: "2400"
+          REAL_CAP: "3600"
           TCP_CONC: "900"
-          MAX_UNIQUE: "20000"
+          MAX_UNIQUE: "100000"
+          POOL_CAP: "28000"
+          USE_STATE: "1"
+          STATE_DB: state/collector.db
+          EXPLORE: "0.05"
+          VANTAGE: github-us
           HTTPS_VERIFY: "1"
         run: python3 ci/collect_real.py
+
+      - name: Independent recheck
+        env:
+          XRAY: /tmp/xraybin/xray
+          TMPDIR: /tmp
+        run: python3 ci/recheck.py --feed out --sample 40
 
       - name: Publish to Cloudflare Pages
         env:

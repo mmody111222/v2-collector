@@ -6,7 +6,7 @@ fetched a real URL through the proxy, and had its exit country read from
 Cloudflare's trace endpoint. See ci/README.md.
 """
 import os, sys, json, base64, re, time, socket, subprocess, asyncio, urllib.parse
-import urllib.request, concurrent.futures, collections, datetime, random
+import urllib.request, concurrent.futures, collections, datetime, random, hashlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 XRAY = os.environ.get('XRAY', 'xray')
@@ -18,46 +18,127 @@ VERIFY_HTTPS = os.environ.get('HTTPS_VERIFY', '1') == '1'
 SOURCES = os.environ.get('SOURCES_FILE', os.path.join(ROOT, 'sources.txt'))
 BASE_PORT = 31000
 TMP = os.environ.get('TMPDIR', '/tmp')
+USE_STATE = os.environ.get('USE_STATE', '0') == '1'
+STATE_DB = os.environ.get('STATE_DB', os.path.join(ROOT, 'state', 'collector.db'))
+POOL = int(os.environ.get('POOL_CAP', str(max(CAP * 8, 6000))))
+EXPLORE = float(os.environ.get('EXPLORE', '0.05'))
+VANTAGE = os.environ.get('VANTAGE', 'github-us')
+try:
+    import state as st
+except Exception:
+    st = None
+
+# Country hint from remarks / source paths. pycountry is optional: without it,
+# only the common fallback codes are recognised.
+try:
+    import pycountry
+    ISO2 = {c.alpha_2 for c in pycountry.countries}
+    NAME2CC = {c.name.lower(): c.alpha_2 for c in pycountry.countries}
+except Exception:
+    ISO2 = set('US DE NL GB FR CA AU JP KR SG HK TW IN BR RU UA PL RO CZ GR ES IT '
+               'CH AT SE NO DK FI IE IS TR IR IQ IL AE SA EG QA KW OM BH JO MA DZ '
+               'TN LY PK BD LK NP ID MY TH VN PH CN KZ GE AM AZ'.split())
+    NAME2CC = {'egypt': 'EG', 'saudi arabia': 'SA', 'united arab emirates': 'AE',
+               'qatar': 'QA', 'kuwait': 'KW', 'oman': 'OM', 'bahrain': 'BH',
+               'jordan': 'JO', 'iraq': 'IQ', 'turkey': 'TR', 'iran': 'IR'}
+CC_BLOCK = {'SS', 'CF', 'WS', 'NA'}
+FLAG_RE = re.compile(r'[\U0001F1E6-\U0001F1FF]{2}')
+CC_TOKEN_RE = re.compile(r'(?:^|[\s\[\(\|_\-])([A-Z]{2})(?:$|[\s\]\)\|_\-])')
+
+def claim_cc(text):
+    if not text:
+        return None
+    text = str(text)
+    m = FLAG_RE.search(text)
+    if m:
+        cc = ''.join(chr(ord(ch) - 0x1F1E6 + 65) for ch in m.group(0))
+        if cc in ISO2:
+            return cc
+    for m in CC_TOKEN_RE.finditer(text[:120].upper()):
+        if m.group(1) in ISO2 and m.group(1) not in CC_BLOCK:
+            return m.group(1)
+    return None
+
+def source_cc(url):
+    path = urllib.parse.urlparse(url).path
+    m = re.search(r'/(?:Countries|Splitted-By-Country)/([A-Za-z]{2})\.txt$', path)
+    if m and m.group(1).upper() in ISO2:
+        return m.group(1).upper()
+    stem = os.path.basename(path)
+    if stem.endswith('.txt'):
+        stem = stem[:-4]
+    return NAME2CC.get(stem.replace('_', ' ').lower())
 
 def log(*a):
     print(time.strftime('%H:%M:%S'), *a, flush=True)
 
 # ---------- sources ----------
-URI_RE = re.compile(r'(?:vmess|vless|trojan|ss)://[^\s"\'<>\\]+')
+URI_RE = re.compile(r'(?<![A-Za-z0-9+.-])(?:vmess|vless|trojan|ss)://[^\s"\'<>\\]+')
+B64_RE = re.compile(r'[A-Za-z0-9+/=_-]{80,}')
 
 def fetch(url):
+    """Fetch a source with two attempts. A single timeout drops ~8% of sources."""
+    for attempt in range(2):
+        try:
+            req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+            with urllib.request.urlopen(req, timeout=40) as r:
+                return url, r.read().decode('utf-8', 'replace')
+        except Exception:
+            if attempt == 0:
+                time.sleep(1)
+    return url, ''
+
+def b64_try(txt):
+    s = txt.strip()
+    if not (20 <= len(s) <= 400000):
+        return None
     try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req, timeout=40) as r:
-            return url, r.read().decode('utf-8', 'replace')
+        d = base64.b64decode(s + '=' * (-len(s) % 4), validate=False).decode('utf-8', 'replace')
     except Exception:
-        return url, ''
+        return None
+    return d if '://' in d else None
 
 def maybe_b64(txt):
     if '://' in txt:
         return txt
-    s = txt.strip()
-    try:
-        d = base64.b64decode(s + '=' * (-len(s) % 4)).decode('utf-8', 'replace')
-        return d if '://' in d else txt
-    except Exception:
-        return txt
+    return b64_try(txt) or txt
+
+def expand_body(body):
+    """Proxy URIs from plain text, HTML, and base64 blobs embedded in it.
+
+    Many sources publish a base64 subscription blob inside an HTML page. The
+    whole-body decode misses those, so the audit and the collector would see
+    different supply (39k raw links on the 2026-12-15 snapshot).
+    """
+    body = body.replace('&amp;', '&')
+    found = URI_RE.findall(body)
+    whole = maybe_b64(body)
+    if whole is not body:
+        found.extend(URI_RE.findall(whole))
+    for tok in B64_RE.findall(body):
+        dec = b64_try(tok)
+        if dec:
+            found.extend(URI_RE.findall(dec))
+    return list(dict.fromkeys(found))
 
 def collect_sources():
-    urls = [l.strip() for l in open(SOURCES).read().splitlines()
+    urls = [l.strip().lstrip('\ufeff') for l in open(SOURCES, encoding='utf-8').read().splitlines()
             if l.strip() and not l.strip().startswith('#')]
     per = {}
     links = []
+    link_source = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=20) as ex:
         for url, body in ex.map(fetch, urls):
             if not body:
                 per[url] = 0
                 continue
-            found = URI_RE.findall(maybe_b64(body).replace('&amp;', '&'))
+            found = expand_body(body)
             per[url] = len(found)
             links.extend(found)
+            for u in found:
+                link_source.setdefault(u, url)
     log('sources: %d/%d answered, %d raw links' % (sum(1 for v in per.values() if v), len(urls), len(links)))
-    return links, per
+    return links, per, link_source
 
 # ---------- uri -> xray outbound ----------
 def b64d(s):
@@ -156,51 +237,71 @@ def parse(uri):
             host, port = str(j.get('add') or ''), int(j.get('port') or 0)
             if not host or not port:
                 return None
-            return {'kind': 'vmess', 'host': host, 'port': port, 'uri': uri}
+            return {'kind': 'vmess', 'host': host, 'port': port, 'uri': uri,
+                    'cred': str(j.get('id') or ''), 'remark': str(j.get('ps') or '')}
         u = urllib.parse.urlparse(uri)
         if u.scheme == 'vless':
             if not UUID.match(u.username or '') or not u.hostname or not u.port:
                 return None
-            return {'kind': 'vless', 'host': u.hostname, 'port': u.port, 'uri': uri}
+            return {'kind': 'vless', 'host': u.hostname, 'port': u.port, 'uri': uri,
+                    'cred': u.username or '',
+                    'remark': urllib.parse.unquote(u.fragment or '')}
         if u.scheme == 'trojan':
             if not u.hostname or not u.port or not u.username:
                 return None
-            return {'kind': 'trojan', 'host': u.hostname, 'port': u.port, 'uri': uri}
+            return {'kind': 'trojan', 'host': u.hostname, 'port': u.port, 'uri': uri,
+                    'cred': urllib.parse.unquote(u.username or ''),
+                    'remark': urllib.parse.unquote(u.fragment or '')}
         if u.scheme == 'ss':
             rest = uri[5:].split('#')[0]
             if '@' in rest:
                 hp = rest.split('@', 1)[1].split('?')[0].split('/')[0]
                 h, p = hp.rsplit(':', 1)
+                cred = rest.split('@', 1)[0]
             else:
                 dec = b64d(rest.split('?')[0])
                 h, p = dec.rsplit('@', 1)[1].rsplit(':', 1)
-            return {'kind': 'ss', 'host': h, 'port': int(p), 'uri': uri}
+                cred = dec.rsplit('@', 1)[0]
+            return {'kind': 'ss', 'host': h, 'port': int(p), 'uri': uri,
+                    'cred': cred,
+                    'remark': urllib.parse.unquote(uri.split('#', 1)[1] if '#' in uri else '')}
     except Exception:
         return None
     return None
 
 # ---------- tcp prefilter ----------
-async def tcp_ping(it, sem, res):
+async def tcp_ping(it, sem, out, idx):
     async with sem:
+        it['tcp_checked'] = True
         t0 = time.time()
         try:
             r, w = await asyncio.wait_for(asyncio.open_connection(it['host'], it['port']), 3.0)
             w.close()
             it['tcp'] = max(1, int((time.time() - t0) * 1000))
-            res.append(it)
+            out[idx] = it
         except Exception:
             pass
 
-def tcp_filter(items):
-    async def run():
-        sem = asyncio.Semaphore(TCPC)
-        res = []
-        await asyncio.gather(*[tcp_ping(x, sem, res) for x in items])
-        return res
-    t0 = time.time()
-    res = asyncio.run(run())
-    log('tcp: %d of %d open in %.0fs' % (len(res), len(items), time.time() - t0))
-    return res
+def tcp_filter(items, chunk=4000, need=None):
+    """TCP-prefilter in chunks, preserving order. Stops when `need` are open.
+
+    Chunking bounds the number of in-flight sockets. A single 18k gather can
+    stall on a constrained network and eat the whole job.
+    """
+    out = []
+    for i in range(0, len(items), chunk):
+        part = items[i:i + chunk]
+        out.extend(asyncio.run(tcp_batch(part)))
+        log('tcp: %d/%d chunks, %d open' % (min(i + chunk, len(items)), len(items), len(out)))
+        if need and len(out) >= need:
+            break
+    return out
+
+async def tcp_batch(items):
+    sem = asyncio.Semaphore(TCPC)
+    out = [None] * len(items)
+    await asyncio.gather(*[tcp_ping(x, sem, out, i) for i, x in enumerate(items)])
+    return [x for x in out if x is not None]
 
 # ---------- real test ----------
 def build_cfg(batch):
@@ -298,10 +399,12 @@ def real_batch(batch):
             ip = [l.split('=')[1] for l in body.splitlines() if l.startswith('ip=')][0]
             return {'ok': True, 'ms': ms, 'loc': loc, 'ip': ip}
         return {'ok': False, 'err': 'no-trace'}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=40) as ex:
-        for it, r in zip(batch, ex.map(one, batch)):
-            it['res'] = r
-    proc.kill()
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=40) as ex:
+            for it, r in zip(batch, ex.map(one, batch)):
+                it['res'] = r
+    finally:
+        proc.kill()
 
 def https_verify(items):
     def free_port():
@@ -324,7 +427,13 @@ def https_verify(items):
         p = os.path.join(TMP, 'h%d.json' % port)
         json.dump(cfg, open(p, 'w'))
         pr = subprocess.Popen([XRAY, 'run', '-c', p], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        time.sleep(0.4)
+        t0 = time.time()
+        while time.time() - t0 < 2:
+            try:
+                socket.create_connection(('127.0.0.1', port), 0.1).close()
+                break
+            except OSError:
+                time.sleep(0.05)
         code = curl_code(port, 'https://cp.cloudflare.com/generate_204', 6)
         pr.kill()
         try:
@@ -344,51 +453,73 @@ def flag(cc):
 def b64e(s):
     return base64.b64encode(s.encode()).decode()
 
-def write_feed(rows, stats, per_source):
+def write_feed(rows, stats, per_source, state_stats=None):
+    state_stats = state_stats or {}
     os.makedirs(os.path.join(OUT, 'country'), exist_ok=True)
     os.makedirs(os.path.join(OUT, 'protocol'), exist_ok=True)
     rows.sort(key=lambda r: r[3])
     links = [r[0] for r in rows]
-    open(os.path.join(OUT, 'all.txt'), 'w').write(b64e('\n'.join(links)))
-    open(os.path.join(OUT, 'fast.txt'), 'w').write(b64e('\n'.join(links[:300])))
-    open(os.path.join(OUT, 'clean.txt'), 'w').write(b64e('\n'.join(links[:60])))
+    open(os.path.join(OUT, 'all.txt'), 'w', encoding='utf-8').write(b64e('\n'.join(links)))
+    open(os.path.join(OUT, 'fast.txt'), 'w', encoding='utf-8').write(b64e('\n'.join(links[:300])))
+    open(os.path.join(OUT, 'clean.txt'), 'w', encoding='utf-8').write(b64e('\n'.join(links[:60])))
+    stable = [r for r in rows if len(r) > 5 and r[5] == 'stable']
+    open(os.path.join(OUT, 'stable.txt'), 'w', encoding='utf-8').write(b64e('\n'.join(r[0] for r in stable)))
     gulf = [r for r in rows if r[1] in ('SA', 'AE', 'KW', 'QA', 'BH', 'OM')]
-    open(os.path.join(OUT, 'gulf4.txt'), 'w').write(b64e('\n'.join(r[0] for r in gulf)))
-    open(os.path.join(OUT, 'telegram.txt'), 'w').write(b64e(''))
+    open(os.path.join(OUT, 'gulf4.txt'), 'w', encoding='utf-8').write(b64e('\n'.join(r[0] for r in gulf)))
+    open(os.path.join(OUT, 'telegram.txt'), 'w', encoding='utf-8').write(b64e(''))
     byc = collections.defaultdict(list)
     byp = collections.defaultdict(list)
     for r in rows:
         byc[r[1]].append(r)
         byp[r[2]].append(r)
     for cc, rs in byc.items():
-        open(os.path.join(OUT, 'country', '%s.txt' % cc), 'w').write(b64e('\n'.join(r[0] for r in rs)))
+        open(os.path.join(OUT, 'country', '%s.txt' % cc), 'w', encoding='utf-8').write(b64e('\n'.join(r[0] for r in rs)))
     for p, rs in byp.items():
-        open(os.path.join(OUT, 'protocol', '%s.txt' % p), 'w').write(b64e('\n'.join(r[0] for r in rs)))
-    json.dump(rows, open(os.path.join(OUT, 'configs.json'), 'w'), ensure_ascii=False)
+        open(os.path.join(OUT, 'protocol', '%s.txt' % p), 'w', encoding='utf-8').write(b64e('\n'.join(r[0] for r in rs)))
+    json.dump(rows, open(os.path.join(OUT, 'configs.json'), 'w', encoding='utf-8'), ensure_ascii=False)
 
     countries = []
     for cc, rs in sorted(byc.items(), key=lambda kv: -len(kv[1])):
         ms = [r[3] for r in rs]
+        s = state_stats.get(cc, {})
         countries.append({'code': cc, 'flag': flag(cc), 'count': len(rs), 'total': len(rs),
                           'best': min(ms), 'avg': int(sum(ms) / len(ms)), 'clean': 0, 'tg': 0,
+                          'supply': s.get('supply', len(rs)),
+                          'tested': s.get('tested', len(rs)),
+                          'verified': s.get('verified', len(rs)),
+                          'stable': s.get('stable', 0),
+                          'last_ok': s.get('last_ok'),
                           'protocols': sorted({r[2] for r in rs})})
     protocols = []
     for p, rs in sorted(byp.items(), key=lambda kv: -len(kv[1])):
         protocols.append({'name': p, 'count': len(rs), 'total': len(rs), 'best': min(r[3] for r in rs)})
+    sha = hashlib.sha256()
+    for uri in sorted(links):
+        sha.update(uri.encode())
+        sha.update(b'\n')
+    feed_sha = sha.hexdigest()
     data = {'updated': datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat(),
             'duration_sec': stats.get('duration', 0),
+            'feed_sha256': feed_sha,
+            'tiers': {'stable': len(stable),
+                      'verified': max(0, len(rows) - len(stable)),
+                      'reachable': max(0, stats.get('tcp_alive', 0) - len(rows))},
             'stats': {'raw': stats['raw'], 'unique': stats['unique'], 'tested': stats['tested'],
                       'tcp_alive': stats['tcp_alive'], 'alive': len(rows), 'clean': len(links[:60]),
-                      'countries': len(countries), 'telegram_alive': 0},
+                      'countries': len(countries), 'telegram_alive': 0,
+                      'stable': len(stable),
+                      'state_nodes': stats.get('state_nodes', 0),
+                      'state_tested': stats.get('state_tested', 0),
+                      'state_verified': stats.get('state_verified', 0)},
             'files': {'all': len(rows), 'fast': min(300, len(rows)), 'clean': len(links[:60]),
-                      'gulf4': len(gulf), 'telegram': 0},
+                      'stable': len(stable), 'gulf4': len(gulf), 'telegram': 0},
             'countries': countries, 'protocols': protocols,
             'sources': {k: v for k, v in per_source.items() if v}, 'sources_alive': {},
             'test_mode': 'real',
             'real_test': {'method': 'xray real delay + exit country', 'verified': 'https' if VERIFY_HTTPS else 'http',
                           'tested': stats['tested'], 'passed': stats['passed']},
             'udp_test': None}
-    json.dump(data, open(os.path.join(OUT, 'data.json'), 'w'), ensure_ascii=False, indent=1)
+    json.dump(data, open(os.path.join(OUT, 'data.json'), 'w', encoding='utf-8'), ensure_ascii=False, indent=1)
     # page
     page = open(os.path.join(ROOT, 'docs', 'index.html'), encoding='utf-8').read()
     page = re.sub(r"const RAW = new URLSearchParams\(location\.search\)\.get\('raw'\) \|\| `[^`]*`;",
@@ -400,9 +531,31 @@ def write_feed(rows, stats, per_source):
             open(os.path.join(OUT, extra), 'wb').write(open(src, 'rb').read())
     return data
 
+def add_verified_pool(conn, rows, now, cap=2000):
+    """Add verified/stable nodes that passed in the last 24h to this run's rows."""
+    by_uri = {r[0]: r for r in rows}
+    cutoff = int(now) - 24 * 3600
+    for r in conn.execute(
+            """SELECT uri, scheme, COALESCE(exit_cc, claimed_cc, 'XX') AS cc,
+                      COALESCE(latency_ms, 9999) AS ms, source, tier
+               FROM nodes
+               WHERE tier IN ('verified','stable') AND last_ok >= ?
+               ORDER BY latency_ms LIMIT ?""", (cutoff, cap)):
+        if r['uri'] not in by_uri:
+            by_uri[r['uri']] = [r['uri'], r['cc'], r['scheme'], r['ms'],
+                                r['source'] or VANTAGE, r['tier']]
+    out, seen = [], set()
+    for r in by_uri.values():
+        key = r[0].split('#')[0]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(r)
+    return out
+
 def main():
     t0 = time.time()
-    links, per_source = collect_sources()
+    links, per_source, link_source = collect_sources()
     random.seed(int(os.environ.get('SEED', '7')))
     random.shuffle(links)
     seen = set()
@@ -415,14 +568,42 @@ def main():
         if k in seen:
             continue
         seen.add(k)
+        it['key'] = k
+        it['scheme'] = it['kind']
+        it['source'] = link_source.get(u)
+        it['claimed_cc'] = claim_cc(it.get('remark')) or source_cc(it.get('source') or '')
+        it['cred_hash'] = hashlib.sha1((it.get('cred') or '').encode()).hexdigest()[:10]
+        it['endpoint'] = '%s|%s|%s|%s' % (it['kind'], it['host'].lower(), it['port'], it['cred_hash'])
         items.append(it)
     unique = len(items)
-    if unique > MAXU:
+    if MAXU > 0 and unique > MAXU:
         items = items[:MAXU]
-    log('unique: %d, testing %d' % (unique, len(items)))
-    alive = tcp_filter(items)
-    random.shuffle(alive)
-    cand = alive[:CAP]
+    log('unique: %d, parsed: %d' % (unique, len(items)))
+
+    conn = None
+    if USE_STATE:
+        if st is None:
+            raise SystemExit('USE_STATE=1 but ci/state.py is missing')
+        conn = st.connect(STATE_DB)
+        st.upsert_many(conn, items)
+        pool = [dict(r) for r in st.pick(conn, budget=POOL, now=int(time.time()),
+                                         quota=3, gap_quota=10, explore=EXPLORE)]
+        for it in pool:
+            it['kind'] = it['scheme']
+        log('state: %d due candidates, pool %d' % (len(pool), POOL))
+        alive = tcp_filter(pool, need=CAP)
+        alive_keys = {it['key'] for it in alive}
+        for it in pool:
+            if it.get('tcp_checked') and it['key'] not in alive_keys:
+                st.record(conn, it['key'], ok=False, now=int(time.time()),
+                          vantage=VANTAGE, error='tcp', commit=False)
+        conn.commit()
+        # Keep water-filling order: alive inherits the country-diverse pool order.
+        cand = alive[:CAP]
+    else:
+        alive = tcp_filter(items, need=CAP)
+        random.shuffle(alive)
+        cand = alive[:CAP]
     log('real-testing %d candidates' % len(cand))
     done = 0
     for i in range(0, len(cand), 50):
@@ -439,10 +620,41 @@ def main():
     else:
         final = passed
     rows = [[it['uri'], it['res'].get('loc') or 'XX', it['kind'],
-             it['res'].get('ms') or it.get('tcp') or 9999, 'github'] for it in final]
+             it['res'].get('ms') or it.get('tcp') or 9999,
+             it.get('source') or VANTAGE,
+             it.get('tier') or 'verified'] for it in final]
+
+    # Publish the verified pool, not only this run's passes. A node that passed
+    # 20 hours ago is still verified; dropping it between runs is why the old
+    # feed shrank back to a few hundred nodes every 3 hours.
+    state_stats = None
+    state_nodes = state_tested = state_verified = 0
+    if conn is not None:
+        now = int(time.time())
+        final_keys = {it['key'] for it in final}
+        for it in cand:
+            ok = it['key'] in final_keys
+            res = it.get('res', {})
+            it['tier'] = st.record(conn, it['key'], ok=ok, now=now,
+                                   latency_ms=res.get('ms') or it.get('tcp'),
+                                   exit_ip=res.get('ip'), exit_cc=res.get('loc'),
+                                   vantage=VANTAGE,
+                                   error=None if ok else (res.get('err') or 'https'),
+                                   commit=False)
+        conn.commit()
+        state_stats = {r['cc']: r for r in st.country_stats(conn)}
+        state_nodes = conn.execute('SELECT COUNT(*) FROM nodes').fetchone()[0]
+        state_tested = conn.execute('SELECT COUNT(*) FROM nodes WHERE last_tested IS NOT NULL').fetchone()[0]
+        state_verified = conn.execute(
+            "SELECT COUNT(*) FROM nodes WHERE tier IN ('verified','stable')").fetchone()[0]
+
+        rows = add_verified_pool(conn, rows, now)
+
     stats = {'raw': len(links), 'unique': unique, 'tested': len(cand), 'tcp_alive': len(alive),
-             'passed': len(passed), 'duration': int(time.time() - t0)}
-    data = write_feed(rows, stats, per_source)
+             'passed': len(passed), 'duration': int(time.time() - t0),
+             'state_nodes': state_nodes, 'state_tested': state_tested,
+             'state_verified': state_verified}
+    data = write_feed(rows, stats, per_source, state_stats)
     log('published %d servers in %d countries' % (data['stats']['alive'], data['stats']['countries']))
 
 if __name__ == '__main__':

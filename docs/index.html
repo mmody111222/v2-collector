@@ -146,7 +146,7 @@
   const pingClass = ms => ms < 150 ? 'g' : ms < 400 ? 'm' : 'r';
   const PROTO_NAMES = {vless:'VLESS', vmess:'VMess', trojan:'Trojan', ss:'Shadowsocks', hysteria2:'Hysteria2', tuic:'TUIC'};
 
-  let DATA = null, CONFIGS = null;
+  let DATA = null, CONFIGS = null, RECHECK = null;
   const selected = new Map(); // id -> {id, name, file, kind, match}
   let sortBy = 'ping', search = '';
 
@@ -167,6 +167,10 @@
       const r = await fetch(RAW + 'data.json?t=' + Date.now(), {cache: 'no-store'});
       if (!r.ok) throw new Error(r.status);
       DATA = await r.json();
+      try {
+        const q = await fetch(RAW + 'recheck.json?t=' + Date.now(), {cache: 'no-store'});
+        if (q.ok) RECHECK = await q.json();
+      } catch (e) {}
       render();
       loadIps();
     } catch (e) {
@@ -177,7 +181,7 @@
 
   function render() {
     const d = DATA;
-    $('#updated').textContent = `آخر تحديث ${timeAgo(d.updated)} • بيتحدث كل 3 ساعات`;
+    $('#updated').textContent = `آخر تحديث ${timeAgo(d.updated)} • بيتحدث كل 3 ساعات${d.feed_sha256 ? ' • بصمة ' + d.feed_sha256.slice(0, 12) : ''}${RECHECK ? ` • فحص مستقل ${RECHECK.passed}/${RECHECK.sample}` : ''}`;
     $('#sAlive').textContent = d.stats.alive.toLocaleString('ar');
     $('#sCountries').textContent = d.stats.countries.toLocaleString('ar');
     $('#sTg').textContent = (d.stats.telegram_alive || 0).toLocaleString('ar');
@@ -191,6 +195,7 @@
         <div class="quick">
           <div class="tile" data-id="fast"><div class="check">✓</div><div class="ic">⚡</div><div class="t">الأسرع</div><div class="d">أسرع ${d.files.fast} سيرفر من كل الدول</div></div>
           <div class="tile" data-id="all"><div class="check">✓</div><div class="ic">🌍</div><div class="t">الكل</div><div class="d">${d.files.all.toLocaleString('ar')} سيرفر مترتبين بالبينج</div></div>
+          ${d.files.stable ? `<div class="tile" data-id="stable"><div class="check">✓</div><div class="ic">🛡️</div><div class="t">ثابت</div><div class="d">${d.files.stable.toLocaleString('ar')} سيرفر نجحوا 3 مرات في 24 ساعة</div></div>` : ''}
           ${d.files.telegram ? `<div class="tile" data-id="telegram"><div class="check">✓</div><div class="ic">📡</div><div class="t">تليجرام</div><div class="d">${d.files.telegram.toLocaleString('ar')} سيرفر جايين من قنوات تليجرام</div></div>` : ''}
           ${d.files.warp ? `<div class="tile" data-id="warp"><div class="check">✓</div><div class="ic">🧼</div><div class="t">WARP نظيف</div><div class="d">${d.files.warp.toLocaleString('ar')} كونفيج WARP جاهز بآي بيهات مش متكشفة</div></div>` : ''}
         </div>
@@ -243,7 +248,7 @@
       <div class="row" data-id="c:${c.code}">
         <div class="check">✓</div>
         <div class="flag">${c.flag}</div>
-        <div class="name"><b>${regionName(c.code)}</b><span>${c.total} سيرفر • ${c.protocols.map(p => PROTO_NAMES[p] || p).join('، ')}${c.tg ? ` • 📡${c.tg}` : ''}</span></div>
+        <div class="name"><b>${regionName(c.code)}</b><span>${c.total} سيرفر • ${c.protocols.map(p => PROTO_NAMES[p] || p).join('، ')}${c.tested ? ` • ${c.tested} مُختبَر` : ''}${c.stable ? ` • ${c.stable} ثابت` : ''}${c.tg ? ` • 📡${c.tg}` : ''}</span></div>
         <div class="ping ${pingClass(c.best)}">${c.best}ms</div>
       </div>`).join('') || '<div class="empty">مفيش نتائج</div>';
     refresh();
@@ -252,6 +257,7 @@
   function itemFor(id) {
     if (id === 'fast') return {id, name: '⚡ الأسرع', file: 'fast.txt', match: () => true, top: DATA.files.fast};
     if (id === 'all') return {id, name: '🌍 الكل', file: 'all.txt', match: () => true};
+    if (id === 'stable') return {id, name: '🛡️ ثابت', file: 'stable.txt', match: r => r[5] === 'stable'};
     if (id === 'telegram') return {id, name: '📡 تليجرام', file: 'telegram.txt', match: r => r[4] === 'telegram'};
     if (id === 'warp') return {id, name: '🧼 WARP نظيف', file: 'warp.txt', match: () => false};
     if (id.startsWith('p:')) { const p = id.slice(2); return {id, name: '🔐 ' + (PROTO_NAMES[p] || p), file: `protocol/${p}.txt`, match: r => r[2] === p}; }
