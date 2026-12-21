@@ -62,6 +62,9 @@ jobs:
           TMPDIR: /tmp
         run: python3 ci/recheck.py --feed out --sample 40
 
+      - name: Telegram MTProto proxies
+        run: python3 scripts/tgproxy.py --sources tgproxy-sources.txt --out out
+
       - name: Publish to Cloudflare Pages
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
