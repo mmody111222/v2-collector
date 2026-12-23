@@ -65,6 +65,14 @@ jobs:
       - name: Telegram MTProto proxies
         run: python3 scripts/tgproxy.py --sources tgproxy-sources.txt --out out
 
+      # آي بي نظيف: قايمة آي بيهات كلاودفلير المش متكشفة كـ VPN/بروكسي.
+      # continue-on-error عشان لو المصادر وقعت ميوقفش نشر السيرفرات.
+      - name: Clean IP list
+        continue-on-error: true
+        run: |
+          python3 scripts/cleanip.py --manual cleanip-manual.txt --sources cleanip-sources.txt --out out
+          ls -l out/cleanip.json out/cleanip.txt
+
       - name: Publish to Cloudflare Pages
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
