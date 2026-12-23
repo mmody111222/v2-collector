@@ -23,6 +23,8 @@ STATE_DB = os.environ.get('STATE_DB', os.path.join(ROOT, 'state', 'collector.db'
 POOL = int(os.environ.get('POOL_CAP', str(max(CAP * 8, 6000))))
 EXPLORE = float(os.environ.get('EXPLORE', '0.05'))
 VANTAGE = os.environ.get('VANTAGE', 'github-us')
+GEO = os.environ.get('GEO_RESOLVE', '1') == '1'
+GEO_TIEBREAK = os.environ.get('GEO_TIEBREAK', '1') == '1'
 try:
     import state as st
 except Exception:
@@ -451,6 +453,140 @@ def https_verify(items):
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as ex:
         return list(ex.map(one, items))
 
+# ---------- country attribution ----------
+# A published row's country is the country of the IP the config actually exits
+# with, resolved from independent sources instead of the config's name:
+#   1) ip-api.com batch on the exit IP (100 IPs per request)
+#   2) Cloudflare's own geo, read in-band from the trace through the proxy
+#   3) when those two disagree, ipwho.is for that IP only (then RDAP if it fails)
+# Two agreeing sources win. A row nobody can place is labelled XX and kept out
+# of the per-country files instead of being guessed from its name.
+
+def _post(url, data, timeout=30):
+    req = urllib.request.Request(url, data=json.dumps(data).encode(),
+                                 headers={'Content-Type': 'application/json',
+                                          'User-Agent': 'v2-collector/1.0'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+def _get_json(url, timeout=15):
+    req = urllib.request.Request(url, headers={'User-Agent': 'v2-collector/1.0'})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode())
+
+def geo_batch(ips):
+    """ip-api batch: {ip: cc}. Failed batches are retried; a missing ip stays absent."""
+    out = {}
+    if not ips:
+        return out
+    batches = [ips[i:i + 100] for i in range(0, len(ips), 100)]
+    for n, chunk in enumerate(batches):
+        for attempt in range(3):
+            try:
+                arr = _post('http://ip-api.com/batch?fields=status,query,countryCode', chunk)
+                for row in arr:
+                    if row.get('status') == 'success' and row.get('countryCode'):
+                        out[row['query']] = row['countryCode']
+                break
+            except Exception as e:
+                if attempt == 2:
+                    log('  geo: batch %d/%d failed: %s' % (n + 1, len(batches), e))
+                else:
+                    time.sleep(8 + attempt * 7)
+        if n + 1 < len(batches):
+            time.sleep(4.5)          # free tier: 15 requests per minute
+    return out
+
+def geo_tiebreak(ip):
+    """One independent lookup for an IP two sources disagree about."""
+    try:
+        j = _get_json('https://ipwho.is/%s' % ip, 12)
+        cc = j.get('country_code')
+        if j.get('success') and cc:
+            return cc
+    except Exception:
+        pass
+    try:
+        for host in ('rdap.arin.net', 'rdap.db.ripe.net'):
+            try:
+                j = _get_json('https://%s/registry/ip/%s' % (host, ip), 12)
+                if j.get('country'):
+                    return j['country']
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return None
+
+def _valid_cc(cc):
+    return cc if (cc and len(cc) == 2 and cc.isalpha() and cc != 'XX') else None
+
+
+def resolve_countries(rows, exit_ip_of):
+    """rows: [uri, cf_cc, kind, ms, source, tier] -> same rows with verified cc."""
+    if not GEO:
+        log('geo: disabled, keeping the trace country')
+        return rows
+    ips = sorted({exit_ip_of.get(r[0]) for r in rows if exit_ip_of.get(r[0])})
+    log('geo: resolving %d unique exit IPs' % len(ips))
+    ipa = geo_batch(ips)
+    log('geo: ip-api answered %d/%d' % (len(ipa), len(ips)))
+
+    cf_of = {}
+    for r in rows:
+        ip = exit_ip_of.get(r[0])
+        if ip:
+            cf_of.setdefault(ip, _valid_cc(r[1]))
+    need = [ip for ip in ips if ipa.get(ip) and cf_of.get(ip) and ipa[ip] != cf_of[ip]]
+    log('geo: %d IPs where ip-api and the trace disagree' % len(need))
+
+    tie = {}
+    if need and GEO_TIEBREAK:
+        for n, ip in enumerate(need):
+            cc = geo_tiebreak(ip)
+            if cc:
+                tie[ip] = cc
+            if n + 1 < len(need):
+                time.sleep(0.7)
+        log('geo: tiebreak answered %d/%d' % (len(tie), len(need)))
+        if not tie:
+            log('geo: TIEBREAK UNAVAILABLE — keeping the in-band trace country for those %d IPs' % len(need))
+
+    out = []
+    unresolved = three_way = 0
+    changed = 0
+    for r in rows:
+        ip = exit_ip_of.get(r[0])
+        a = ipa.get(ip) if ip else None
+        cf = _valid_cc(r[1])
+        if a and cf:
+            if a == cf:
+                cc = a
+            elif ip in tie:
+                t = tie[ip]
+                if t in (a, cf):
+                    cc = t
+                else:
+                    cc = None          # three sources, three answers: unknown
+                    three_way += 1
+            else:
+                cc = cf                # no tiebreak answer: in-band measurement stands
+        elif a:
+            cc = a
+        elif cf:
+            cc = cf
+        else:
+            cc = None
+        if cc is None:
+            cc = 'XX'
+            unresolved += 1
+        if cc != r[1]:
+            changed += 1
+        out.append([r[0], cc] + list(r[2:]))
+    log('geo: %d rows relabelled, %d unresolved (XX), %d three-way splits'
+        % (changed, unresolved, three_way))
+    return out
+
 # ---------- feed ----------
 def flag(cc):
     if not cc or len(cc) != 2 or not cc.isalpha():
@@ -460,11 +596,33 @@ def flag(cc):
 def b64e(s):
     return base64.b64encode(s.encode()).decode()
 
+def display_name(uri, cc):
+    """Rewrite a config's displayed name so it starts with its verified country."""
+    if not cc or cc == 'XX' or len(cc) != 2 or not cc.isalpha():
+        return uri
+    fl = flag(cc)
+    try:
+        if uri.startswith('vmess://'):
+            o = json.loads(b64d(uri[len('vmess://'):]))
+            orig = FLAG_RE.sub('', str(o.get('ps') or '')).strip(' ·-|')
+            o['ps'] = ('%s %s · %s' % (fl, cc, orig)) if orig else ('%s %s' % (fl, cc))
+            return 'vmess://' + base64.b64encode(
+                json.dumps(o, ensure_ascii=False).encode('utf-8')).decode()
+        base, _, frag = uri.partition('#')
+        orig = FLAG_RE.sub('', urllib.parse.unquote(frag)).strip(' ·-|') if frag else ''
+        name = ('%s %s · %s' % (fl, cc, orig)) if orig else ('%s %s' % (fl, cc))
+        return base + '#' + urllib.parse.quote(name, safe='')
+    except Exception:
+        return uri
+
+
 def write_feed(rows, stats, per_source, state_stats=None):
     state_stats = state_stats or {}
     os.makedirs(os.path.join(OUT, 'country'), exist_ok=True)
     os.makedirs(os.path.join(OUT, 'protocol'), exist_ok=True)
     rows.sort(key=lambda r: r[3])
+    for r in rows:
+        r[0] = display_name(r[0], r[1])
     links = [r[0] for r in rows]
     open(os.path.join(OUT, 'all.txt'), 'w', encoding='utf-8').write(b64e('\n'.join(links)))
     open(os.path.join(OUT, 'fast.txt'), 'w', encoding='utf-8').write(b64e('\n'.join(links[:300])))
@@ -477,7 +635,8 @@ def write_feed(rows, stats, per_source, state_stats=None):
     byc = collections.defaultdict(list)
     byp = collections.defaultdict(list)
     for r in rows:
-        byc[r[1]].append(r)
+        if r[1] and r[1] != 'XX':
+            byc[r[1]].append(r)
         byp[r[2]].append(r)
     for cc, rs in byc.items():
         open(os.path.join(OUT, 'country', '%s.txt' % cc), 'w', encoding='utf-8').write(b64e('\n'.join(r[0] for r in rs)))
@@ -538,19 +697,25 @@ def write_feed(rows, stats, per_source, state_stats=None):
             open(os.path.join(OUT, extra), 'wb').write(open(src, 'rb').read())
     return data
 
-def add_verified_pool(conn, rows, now, cap=2000):
-    """Add verified/stable nodes that passed in the last 24h to this run's rows."""
+def add_verified_pool(conn, rows, now, exit_ip_of, cap=2000):
+    """Add verified/stable nodes that passed in the last 24h to this run's rows.
+
+    The country is re-resolved from the exit IP the node was last seen on; the
+    name/source hint is only a last resort for nodes that never recorded one.
+    """
     by_uri = {r[0]: r for r in rows}
     cutoff = int(now) - 24 * 3600
     for r in conn.execute(
-            """SELECT uri, scheme, COALESCE(exit_cc, claimed_cc, 'XX') AS cc,
-                      COALESCE(latency_ms, 9999) AS ms, source, tier
+            """SELECT uri, scheme, COALESCE(exit_cc, 'XX') AS cc,
+                      COALESCE(latency_ms, 9999) AS ms, source, tier, exit_ip
                FROM nodes
                WHERE tier IN ('verified','stable') AND last_ok >= ?
                ORDER BY latency_ms LIMIT ?""", (cutoff, cap)):
         if r['uri'] not in by_uri:
             by_uri[r['uri']] = [r['uri'], r['cc'], r['scheme'], r['ms'],
                                 r['source'] or VANTAGE, r['tier']]
+            if r['exit_ip']:
+                exit_ip_of[r['uri']] = r['exit_ip']
     out, seen = [], set()
     for r in by_uri.values():
         key = r[0].split('#')[0]
@@ -626,6 +791,11 @@ def main():
         log('https verified %d of %d' % (len(final), len(passed)))
     else:
         final = passed
+    exit_ip_of = {}
+    for it in final:
+        ip = it['res'].get('ip')
+        if ip:
+            exit_ip_of[it['uri']] = ip
     rows = [[it['uri'], it['res'].get('loc') or 'XX', it['kind'],
              it['res'].get('ms') or it.get('tcp') or 9999,
              it.get('source') or VANTAGE,
@@ -655,7 +825,9 @@ def main():
         state_verified = conn.execute(
             "SELECT COUNT(*) FROM nodes WHERE tier IN ('verified','stable')").fetchone()[0]
 
-        rows = add_verified_pool(conn, rows, now)
+        rows = add_verified_pool(conn, rows, now, exit_ip_of)
+
+    rows = resolve_countries(rows, exit_ip_of)
 
     stats = {'raw': len(links), 'unique': unique, 'tested': len(cand), 'tcp_alive': len(alive),
              'passed': len(passed), 'duration': int(time.time() - t0),
